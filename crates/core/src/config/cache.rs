@@ -254,10 +254,11 @@ impl From<CustomStore> for StoreConfig {
 /// [memo](crate::cache::Repository::memo) doesn't roll back, so it can return a discarded value
 /// until its scope ends.
 ///
-/// Reads may use a read replica unless the connection is sticky, but `add` and counters always
-/// read from the writer. On PostgreSQL and MySQL, locks stay outside any transaction, so other
-/// processes see them at once and a rollback doesn't release them. SQLite allows only one
-/// writer, so on SQLite a lock joins the transaction.
+/// All reads and writes use the writer connection, so cached values, rate limits, and pruning
+/// stay consistent when read replicas lag. Reads don't mark the connection modified for sticky
+/// reads. On PostgreSQL and MySQL, locks stay outside any transaction, so other processes see
+/// them at once and a rollback doesn't release them. SQLite allows only one writer, so on SQLite
+/// a lock joins the transaction.
 ///
 /// After a write, the store deletes expired values and locks in the background, at most once per
 /// [`prune_every`](Self::prune_every) interval. Requests never wait for this pruning. If pruning

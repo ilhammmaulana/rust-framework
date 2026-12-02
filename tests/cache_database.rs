@@ -1,12 +1,16 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use laravel::Application;
 use laravel::cache::{self, CacheManager, Repository};
 use laravel::config::Env;
 use laravel::config::cache::DatabaseStore;
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::db::{self, AnyConnection, DatabaseManager, Driver};
-use laravel::testing::MakesConsoleRequests;
+use laravel::http::middleware::Throttle;
+use laravel::rate_limit::{self, Limit};
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 
 use crate::cache::eventually;
 use crate::support::TempDir;
@@ -632,4 +636,432 @@ async fn values_and_locks_last_at_least_their_lifetime() -> laravel::Result<()> 
     assert_eq!(value, Some(1), "a one-second value expired after 10 milliseconds");
     assert!(!second, "a second owner took a one-second lock 10 milliseconds later");
     Ok(())
+}
+
+async fn read_write_application(sticky: bool, separate_locks: bool) -> laravel::Result<(Application, TempDir, String)> {
+    let directory = TempDir::new("cache-sqlite-read-write");
+    let writer_url = format!("sqlite://{}?mode=rwc", directory.join("writer.sqlite").display());
+    let reader_url = format!("sqlite://{}?mode=rwc", directory.join("reader.sqlite").display());
+    let locks_url = format!("sqlite://{}?mode=rwc", directory.join("locks.sqlite").display());
+
+    let mut primary = ConnectionConfig::new("sqlite://unused/never.sqlite")
+        .write(Endpoint::new(&writer_url))
+        .read(Endpoint::new(&reader_url))
+        .sticky(sticky);
+    primary.max_connections = 3;
+
+    let mut store = DatabaseStore::new()
+        .table("laravel_cache")
+        .lock_table("laravel_cache_locks")
+        .without_pruning();
+    if separate_locks {
+        store = store.lock_connection("locks");
+    }
+
+    let mut locks_connection = ConnectionConfig::new(&locks_url);
+    locks_connection.max_connections = 3;
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("CACHE_STORE", "database")]))
+        .with_config(move |config, _| {
+            config.database.default = "cache".into();
+            config.database.add_connection("cache", primary);
+            if separate_locks {
+                config.database.add_connection("locks", locks_connection);
+            }
+            config.cache.add_store("database", store);
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route
+                    .get("/attempt", || async { "ok" })
+                    .middleware(Throttle::new(Limit::per_minute(5)).global());
+                route
+                    .get("/initial", || async { "ok" })
+                    .middleware(Throttle::new(Limit::per_minute(5)).global());
+                route
+                    .get("/and", || async { "ok" })
+                    .middleware(Throttle::new(Limit::per_minute(5)).and(Limit::per_hour(1)));
+                route.get("/check", || async {
+                    rate_limit::check("login", Limit::per_minute(1)).await??;
+                    Ok::<_, laravel::Error>("allowed")
+                });
+            });
+        })
+        .create();
+
+    let manager = app.resolve::<DatabaseManager>().await;
+    recreate_tables(
+        &db_connection(&app).await?,
+        &["laravel_cache", "laravel_report_cache", "laravel_cache_locks"],
+    )
+    .await?;
+    if separate_locks {
+        recreate_tables(&manager.connection("locks")?, &["laravel_cache_locks"]).await?;
+    }
+
+    let reader = manager.connect(ConnectionConfig::new(&reader_url))?;
+    recreate_tables(
+        &reader,
+        &["laravel_cache", "laravel_report_cache", "laravel_cache_locks"],
+    )
+    .await?;
+    reader.close().await;
+
+    Ok((app, directory, reader_url))
+}
+
+async fn sync_replica(app: &Application, reader_url: &str) -> laravel::Result<()> {
+    let writer = db_connection(app).await?;
+    let reader = app
+        .resolve::<DatabaseManager>()
+        .await
+        .connect(ConnectionConfig::new(reader_url))?;
+
+    reader.query("DELETE FROM laravel_cache").statement().await?;
+    let rows = writer
+        .query("SELECT \"key\", \"value\", expiration FROM laravel_cache")
+        .use_write_connection()
+        .select()
+        .await?;
+    for row in rows {
+        let key: String = row.try_get(0_usize)?;
+        let value: String = row.try_get(1_usize)?;
+        let expiration: laravel::time::Timestamp = row.try_get(2_usize)?;
+        reader
+            .query("INSERT INTO laravel_cache (\"key\", \"value\", expiration) VALUES (?, ?, ?)")
+            .bind(key)
+            .bind(value)
+            .bind(expiration)
+            .insert()
+            .await?;
+    }
+
+    reader.query("DELETE FROM laravel_cache_locks").statement().await?;
+    let locks = writer
+        .query("SELECT \"key\", owner, expiration FROM laravel_cache_locks")
+        .use_write_connection()
+        .select()
+        .await?;
+    for row in locks {
+        let key: String = row.try_get(0_usize)?;
+        let owner: String = row.try_get(1_usize)?;
+        let expiration: laravel::time::Timestamp = row.try_get(2_usize)?;
+        reader
+            .query("INSERT INTO laravel_cache_locks (\"key\", owner, expiration) VALUES (?, ?, ?)")
+            .bind(key)
+            .bind(owner)
+            .bind(expiration)
+            .insert()
+            .await?;
+    }
+
+    reader.close().await;
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn rate_limit_attempt_uses_writer_when_replica_lags_behind_updated_bucket(
+    #[case] sticky: bool,
+) -> laravel::Result<()> {
+    let (app, _directory, reader_url) = read_write_application(sticky, false).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    // Seed v1 on writer, replicate v1 to reader, then advance writer to v2 so replica lags at v1.
+    app.get("/attempt").await.assert_ok();
+    app.scope(async || rate_limit::attempt("api", Limit::per_minute(5)).await)
+        .await??;
+    sync_replica(&app, &reader_url).await?;
+
+    app.get("/attempt").await.assert_ok();
+    app.scope(async || rate_limit::attempt("api", Limit::per_minute(5)).await)
+        .await??;
+
+    let quota = app
+        .scope(async || rate_limit::attempt("api", Limit::per_minute(5)).await)
+        .await??;
+    assert_eq!(quota.remaining(), 2);
+    app.get("/attempt").await.assert_ok();
+
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn rate_limit_attempt_initial_insert_lag_and_throttle_give_back_use_writer(
+    #[case] sticky: bool,
+) -> laravel::Result<()> {
+    let (app, _directory, reader_url) = read_write_application(sticky, false).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    // Seed initial bucket on writer while reader has no row at all.
+    app.get("/initial").await.assert_ok();
+    app.scope(async || rate_limit::attempt("initial", Limit::per_minute(5)).await)
+        .await??;
+
+    app.scope(async || {
+        assert!(!db::default_connection()?.has_modified_records());
+        let quota = rate_limit::attempt("initial", Limit::per_minute(5)).await??;
+        assert_eq!(quota.remaining(), 3);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.get("/initial").await.assert_ok();
+
+    // Exercise Throttle::and -> Bucket::give_back() when replica lags behind the first limit's swap.
+    app.get("/and").await.assert_ok();
+    sync_replica(&app, &reader_url).await?;
+    app.get("/and").await.assert_status(429);
+
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn rate_limit_check_and_hit_use_writer_when_replica_lags(#[case] sticky: bool) -> laravel::Result<()> {
+    let (app, _directory, reader_url) = read_write_application(sticky, false).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    app.scope(async || rate_limit::hit("login", Limit::per_minute(1)).await)
+        .await?;
+
+    // Replica is still empty, but check() reads the writer and enforces the exhausted limit.
+    let rejected = app
+        .scope(async || rate_limit::check("login", Limit::per_minute(1)).await)
+        .await?
+        .unwrap_err();
+    assert_eq!(rejected.limit(), 1);
+    app.get("/check").await.assert_status(429);
+
+    if !sticky {
+        app.scope(async || {
+            rate_limit::hit("login-same-scope", Limit::per_minute(1)).await?;
+            assert!(
+                rate_limit::check("login-same-scope", Limit::per_minute(1))
+                    .await?
+                    .is_err(),
+                "under sticky = false, check still sees the hit written in the same scope"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    // Replicate exhausted row, then clear on writer; check() reads the writer and allows immediately.
+    sync_replica(&app, &reader_url).await?;
+    app.scope(async || rate_limit::clear("login").await).await?;
+
+    let allowed = app
+        .scope(async || rate_limit::check("login", Limit::per_minute(1)).await)
+        .await?;
+    assert!(allowed.is_ok());
+    app.get("/check").await.assert_ok();
+
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn database_store_get_and_many_read_from_writer_without_marking_modified(
+    #[case] sticky: bool,
+) -> laravel::Result<()> {
+    let (app, _directory, reader_url) = read_write_application(sticky, false).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    app.scope(async || cache::put("k1", 1_i64, MINUTE).await).await?;
+    sync_replica(&app, &reader_url).await?;
+
+    app.scope(async || {
+        cache::put("k1", 2_i64, MINUTE).await?;
+        cache::put("k2", 20_i64, MINUTE).await
+    })
+    .await?;
+
+    app.scope(async || {
+        assert!(!db::default_connection()?.has_modified_records());
+        assert_eq!(cache::many::<i64>(["k1", "k2"]).await?, vec![Some(2), Some(20)]);
+        assert_eq!(cache::get::<i64>("k1").await?, Some(2));
+        assert_eq!(cache::get::<i64>("k2").await?, Some(20));
+        assert!(
+            !db::default_connection()?.has_modified_records(),
+            "cache reads from the writer must not mark the connection modified for sticky reads"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Stale-expired get edge case: replica holds expired row while writer holds refreshed live row.
+    app.scope(async || cache::put("k_exp", 100_i64, Duration::from_secs(5)).await)
+        .await?;
+    sync_replica(&app, &reader_url).await?;
+    app.travel(Duration::from_secs(10));
+    app.scope(async || cache::put("k_exp", 200_i64, MINUTE).await).await?;
+
+    app.scope(async || {
+        assert!(!db::default_connection()?.has_modified_records());
+        assert_eq!(
+            cache::get::<i64>("k_exp").await?,
+            Some(200),
+            "get reads the writer's refreshed live row instead of the replica's expired row"
+        );
+        assert!(!db::default_connection()?.has_modified_records());
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[rstest::rstest]
+#[case(false, false)]
+#[case(true, true)]
+#[tokio::test]
+async fn flexible_refresh_uses_writer_when_replica_lags(
+    #[case] sticky: bool,
+    #[case] separate_locks: bool,
+) -> laravel::Result<()> {
+    let (app, _directory, reader_url) = read_write_application(sticky, separate_locks).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    // Seed initial flexible entry on writer and replicate ("stale", created_old) to reader.
+    let initial = app
+        .scope(async || {
+            cache::flexible("report", Duration::from_secs(5), MINUTE, || async {
+                Ok("stale".to_owned())
+            })
+            .await
+        })
+        .await?;
+    assert_eq!(initial, "stale");
+    sync_replica(&app, &reader_url).await?;
+
+    // Advance past fresh window and have another worker refresh the writer to ("fresh-from-other-worker", created_new).
+    app.travel(Duration::from_secs(6));
+    let other_worker = app
+        .scope(async || {
+            cache::flexible("report", Duration::from_secs(5), MINUTE, || async {
+                Ok("fresh-from-other-worker".to_owned())
+            })
+            .await
+        })
+        .await?;
+    assert_eq!(other_worker, "stale");
+    assert!(
+        eventually(async || {
+            app.scope(async || {
+                Ok(
+                    cache::get::<String>("report").await?.as_deref() == Some("fresh-from-other-worker")
+                        && !cache::lock("laravel:flexible:lock:report", Duration::from_secs(1))?
+                            .is_locked()
+                            .await?,
+                )
+            })
+            .await
+        })
+        .await?,
+        "other worker should finish refreshing writer"
+    );
+
+    // Replica still holds ("stale", created_old), but flexible() reads from writer and returns the fresh value
+    // without re-executing the callback.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let returned = app
+        .scope(async || {
+            let calls = Arc::clone(&calls);
+            cache::flexible("report", Duration::from_secs(5), MINUTE, move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok("recomputed".to_owned())
+            })
+            .await
+        })
+        .await?;
+    assert_eq!(returned, "fresh-from-other-worker");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_store_prune_expired_reads_from_writer_when_replica_lags() -> laravel::Result<()> {
+    let (app, _directory, _reader_url) = read_write_application(false, false).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    // Write an expired entry only to the writer (replica remains empty).
+    app.scope(async || cache::put("ephemeral", 1_i64, Duration::from_secs(5)).await)
+        .await?;
+    app.travel(Duration::from_secs(10));
+
+    app.command("cache:prune database").await.assert_successful();
+
+    let remaining = db_connection(&app)
+        .await?
+        .query("SELECT COUNT(*) FROM laravel_cache")
+        .use_write_connection()
+        .scalar::<i64>()
+        .await?
+        .unwrap_or_default();
+    assert_eq!(remaining, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn increment_and_lock_owner_always_read_from_writer_even_when_replica_lags() -> laravel::Result<()> {
+    let (app, _directory, reader_url) = read_write_application(false, false).await?;
+    app.freeze_time();
+    app.travel_to("2026-10-28T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    // Seed lagging values on writer, sync to reader, then replace writer counter & lock owner.
+    app.scope(async || {
+        cache::put("counter", 1_i64, MINUTE).await?;
+        let replica_lock = cache::restore_lock("job", "replica-owner")?;
+        assert!(
+            replica_lock.refresh_for(MINUTE).await? || {
+                db_connection(&app)
+                    .await?
+                    .query("INSERT INTO laravel_cache_locks (\"key\", owner, expiration) VALUES (?, ?, ?)")
+                    .bind("laravel_cache_job")
+                    .bind("replica-owner")
+                    .bind(laravel::now() + MINUTE)
+                    .insert()
+                    .await?;
+                true
+            }
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    sync_replica(&app, &reader_url).await?;
+
+    app.scope(async || {
+        cache::put("counter", 10_i64, MINUTE).await?;
+        db_connection(&app)
+            .await?
+            .query("UPDATE laravel_cache_locks SET owner = 'writer-owner' WHERE \"key\" = 'laravel_cache_job'")
+            .update()
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    app.scope(async || {
+        assert_eq!(cache::increment("counter", 1).await?, Some(11));
+        assert!(cache::restore_lock("job", "writer-owner")?.is_owned().await?);
+        assert!(!cache::restore_lock("job", "replica-owner")?.is_owned().await?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
 }

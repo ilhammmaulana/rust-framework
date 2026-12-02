@@ -147,7 +147,12 @@ impl DatabaseStore {
         for table in [self.values()?, self.locks()?] {
             loop {
                 let expired = table.clone().filter(col("expiration").le(now()));
-                let keys: Vec<String> = expired.clone().limit(PRUNE_BATCH).pluck("key").await?;
+                let keys: Vec<String> = expired
+                    .clone()
+                    .use_write_connection()
+                    .limit(PRUNE_BATCH)
+                    .pluck("key")
+                    .await?;
                 expired.filter(col("key").is_in(&keys)).delete().await?;
                 if keys.len() < PRUNE_BATCH as usize {
                     break;
@@ -165,6 +170,7 @@ impl Store for DatabaseStore {
         let row = values
             .clone()
             .select(["value", "expiration"])
+            .use_write_connection()
             .into_query()
             .retry_on_lost_connection()
             .select_one_as::<(String, Timestamp)>()
@@ -288,6 +294,7 @@ impl Store for DatabaseStore {
             .values()?
             .select(["key", "value", "expiration"])
             .filter(col("key").is_in(keys))
+            .use_write_connection()
             .into_query()
             .retry_on_lost_connection()
             .select_as::<(String, String, Timestamp)>()
